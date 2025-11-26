@@ -1,0 +1,149 @@
+# crawler.py
+# Chú ý: chỉnh các SELECTOR phù hợp với cấu trúc trang sunwin.sx
+# Mục tiêu: cập nhật file data.json mỗi khi có phiên mới
+
+import json, time, os
+from datetime import datetime
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.common.exceptions import NoSuchElementException
+import random
+
+DATA_FILE = "data.json"
+URL = "https://sunwin.sx/"  # trang gốc; crawler sẽ điều hướng vào page tài xỉu nếu cần
+
+def load_data():
+    if not os.path.exists(DATA_FILE):
+        return []
+    with open(DATA_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_data(data):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+def make_prediction(history):
+    # placeholder: thay bằng thuật toán của bạn
+    # ví dụ: dự đoán ngẫu nhiên + confidence dựa trên chuỗi gần nhất
+    du_doan = random.choice(["Tài", "Xỉu"])
+    do_tin_cay = random.randint(20, 90)
+    return du_doan, do_tin_cay
+
+def parse_page(driver):
+    """
+    Thay đổi các selector trong hàm này theo DOM thật của trang Sunwin.
+    Mình để ví dụ giả định:
+      - Phiên hiện tại: element với id 'session-number' hoặc class 'session'
+      - Mỗi xúc xắc: span với class 'dice-1', 'dice-2', 'dice-3'
+      - Kết quả: element với class 'result-text'
+    Nếu trang dùng iframe hoặc load js, có thể cần switch_to.frame(...) hoặc chờ load.
+    """
+    # --- EXAMPLE SELECTORS (PHẢI CHỈNH THEO TRANG THẬT) ---
+    selectors = {
+        "session": ["#session-number", ".session-number", ".round-id"],
+        "dice1": [".dice-1", ".xucxac1", "#dice1"],
+        "dice2": [".dice-2", ".xucxac2", "#dice2"],
+        "dice3": [".dice-3", ".xucxac3", "#dice3"],
+        "result": [".result-text", ".tai-xiu-result", "#result"]
+    }
+
+    def find_first(driver, choices):
+        for s in choices:
+            try:
+                el = driver.find_element("css selector", s)
+                return el
+            except NoSuchElementException:
+                continue
+        return None
+
+    session_el = find_first(driver, selectors["session"])
+    d1 = find_first(driver, selectors["dice1"])
+    d2 = find_first(driver, selectors["dice2"])
+    d3 = find_first(driver, selectors["dice3"])
+    result_el = find_first(driver, selectors["result"])
+
+    # nếu không tìm thấy, trả None để caller biết cần chỉnh selector
+    if not session_el or not d1 or not d2 or not d3:
+        return None
+
+    try:
+        phien_text = session_el.text.strip()
+        # chuyển thành số (loại bỏ ký tự không số)
+        phien = int(''.join(ch for ch in phien_text if ch.isdigit()))
+    except:
+        phien = None
+
+    try:
+        x1 = int(''.join(ch for ch in d1.text if ch.isdigit()))
+        x2 = int(''.join(ch for ch in d2.text if ch.isdigit()))
+        x3 = int(''.join(ch for ch in d3.text if ch.isdigit()))
+    except:
+        # nếu site dùng ảnh, có thể cần đọc attribute 'alt' hoặc 'data-value'
+        def extract_val(el):
+            v = el.get_attribute("data-value") or el.get_attribute("alt") or el.text
+            return int(''.join(ch for ch in v if ch.isdigit()))
+        x1 = extract_val(d1)
+        x2 = extract_val(d2)
+        x3 = extract_val(d3)
+
+    total = x1 + x2 + x3
+    ket_qua = "Tài" if total >= 11 else "Xỉu"
+    return {
+        "phien": phien,
+        "xuc_xac_1": x1,
+        "xuc_xac_2": x2,
+        "xuc_xac_3": x3,
+        "ket_qua": ket_qua,
+        "total": total
+    }
+
+def run_once():
+    # Chrome headless options
+    options = Options()
+    options.add_argument("--headless=new")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    # tùy môi trường, có thể cần set binary_location cho chrome/chromium
+    driver = webdriver.Chrome(options=options)
+
+    try:
+        driver.get(URL)
+        time.sleep(3)  # chờ load js
+        # nếu cần click vào menu "Tài Xỉu" => tìm link có text 'Tài Xỉu' và click
+        try:
+            link = driver.find_element("link text", "Tài Xỉu")
+            link.click()
+            time.sleep(2)
+        except Exception:
+            pass
+
+        parsed = parse_page(driver)
+        if parsed is None:
+            print("Không tìm thấy selector chuẩn — cần chỉnh selectors trong parse_page()")
+            return False
+
+        data = load_data()
+        last_phien = data[-1]["phien"] if data else 0
+        if parsed["phien"] and parsed["phien"] <= last_phien:
+            print("Không có phiên mới:", parsed["phien"])
+            return True
+
+        # tạo dự đoán cho phiên tiếp theo
+        parsed["phien_hien_tai"] = (parsed["phien"] or last_phien) + 1
+        du_doan, do_tin = make_prediction(data)
+        parsed["du_doan"] = du_doan
+        parsed["do_tin_cay"] = do_tin
+        parsed["time"] = datetime.now().isoformat()
+
+        data.append(parsed)
+        save_data(data)
+        print("Lưu phiên mới:", parsed["phien"])
+        return True
+
+    finally:
+        driver.quit()
+
+if __name__ == "__main__":
+    ok = run_once()
+    if not ok:
+        print("Crawler cần chỉnh selector hoặc site đã thay đổi DOM.")
